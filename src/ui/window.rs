@@ -1,14 +1,15 @@
 //! Main window: hero block, stat cards, live refresh and empty states.
 
-use crate::ui::cards::{StatCard, stat_card};
+use crate::ui::cards::{StatCard, Tone, stat_card};
 use crate::ui::chart::Charts;
+use crate::ui::insights::{self, Insights};
 use adw::prelude::*;
 use battmon::estimate::{LiveEstimate, Tracker};
 use battmon::format;
-use battmon::model::{BatteryInfo, Reading, Status};
+use battmon::model::{BatteryInfo, PowerProfile, Reading, Status};
 use battmon::store::{Sample, Store, default_db_path};
 use battmon::sysfs::Sysfs;
-use gtk::glib;
+use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -47,7 +48,14 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         last_reading: None,
         seeded: false,
         median_discharge_w: None,
+        profiles: profile_proxy(),
     }));
+
+    // Insights are computed only while their page is showing.
+    widgets.view_stack.connect_visible_child_name_notify({
+        let state = Rc::clone(&state);
+        move |_| refresh_insights(&state)
+    });
 
     let timers = Rc::new(RefCell::new(Timers::default()));
 
@@ -104,6 +112,8 @@ struct Widgets {
     power: StatCard,
     extra: Option<StatCard>,
     charts: Charts,
+    view_stack: adw::ViewStack,
+    insights: Insights,
     footer: gtk::Label,
     footer_base: String,
 }
@@ -117,7 +127,6 @@ impl Widgets {
         };
 
         let header = adw::HeaderBar::new();
-        header.set_title_widget(Some(&adw::WindowTitle::new("Battery", &subtitle)));
 
         let banner = adw::Banner::new(BANNER_NO_HISTORY);
         banner.set_revealed(false);
@@ -217,9 +226,26 @@ impl Widgets {
             .child(&clamp)
             .build();
 
+        let insights = Insights::new();
+
+        let view_stack = adw::ViewStack::new();
+        view_stack.add_titled_with_icon(&scroll, Some("now"), "Now", "battery-symbolic");
+        view_stack.add_titled_with_icon(
+            &insights.root,
+            Some("insights"),
+            "Insights",
+            "view-list-bullet-symbolic",
+        );
+
+        let switcher = adw::ViewSwitcher::builder()
+            .stack(&view_stack)
+            .policy(adw::ViewSwitcherPolicy::Wide)
+            .build();
+        header.set_title_widget(Some(&switcher));
+
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
-        view.set_content(Some(&scroll));
+        view.set_content(Some(&view_stack));
 
         Self {
             view,
@@ -233,6 +259,8 @@ impl Widgets {
             power,
             extra,
             charts,
+            view_stack,
+            insights,
             footer,
             footer_base: subtitle,
         }
@@ -248,6 +276,8 @@ struct State {
     last_reading: Option<Reading>,
     seeded: bool,
     median_discharge_w: Option<f64>,
+    /// Power-profiles D-Bus proxy; its cached `ActiveProfile` follows changes.
+    profiles: Option<gio::DBusProxy>,
 }
 
 impl State {
@@ -354,23 +384,10 @@ impl State {
             },
         }
 
-        match reading.power_w {
-            Some(power) => {
-                let subtitle = match (reading.status, reading.rate_pct_per_h()) {
-                    (Status::Charging, Some(rate)) => format!("+{rate:.1} %/h"),
-                    (Status::Discharging, Some(rate)) => format!("−{rate:.1} %/h"),
-                    _ => String::new(),
-                };
-                widgets.power.set(&format!("{power:.1} W"), &subtitle);
-                widgets
-                    .power
-                    .set_success(plugged_in(reading.status, reading.ac_online));
-            }
-            None => {
-                widgets.power.set("n/a", "");
-                widgets.power.set_success(false);
-            }
-        }
+        let card = power_card(reading);
+        widgets.power.set_title(&card.title);
+        widgets.power.set(&card.value, &card.subtitle);
+        widgets.power.set_tone(card.tone);
 
         if let Some(extra) = &widgets.extra {
             if let Some(temp) = reading.temp_c {
@@ -420,21 +437,22 @@ fn refresh_all(state: &Rc<RefCell<State>>) {
 fn refresh_live(state: &Rc<RefCell<State>>) {
     let mut state = state.borrow_mut();
 
-    let Some(reading) = state.sysfs.read(format::now_secs()) else {
+    let Some(mut reading) = state.sysfs.read(format::now_secs()) else {
         state.widgets.stack.set_visible_child_name("status");
         state.widgets.banner.set_revealed(false);
         return;
     };
 
     state.widgets.stack.set_visible_child_name("main");
+    reading.profile = current_profile(state.profiles.as_ref());
     state.tracker.observe(&reading);
     let estimate = state.tracker.estimate(&reading);
     state.paint(&reading, &estimate);
     state.last_reading = Some(reading);
 }
 
-fn refresh_history(state: &Rc<RefCell<State>>) {
-    let mut state = state.borrow_mut();
+fn refresh_history(state_rc: &Rc<RefCell<State>>) {
+    let mut state = state_rc.borrow_mut();
     if !state.ensure_store() {
         return;
     }
@@ -465,6 +483,28 @@ fn refresh_history(state: &Rc<RefCell<State>>) {
         let estimate = state.tracker.estimate(&reading);
         state.paint(&reading, &estimate);
     }
+
+    drop(state);
+    refresh_insights(&state_rc);
+}
+
+/// Reload the 30-day history behind the Insights page, only while it shows.
+fn refresh_insights(state: &Rc<RefCell<State>>) {
+    let mut state = state.borrow_mut();
+    if state.widgets.view_stack.visible_child_name().as_deref() != Some("insights") {
+        return;
+    }
+    if !state.ensure_store() {
+        return;
+    }
+    let Some(store) = &state.store else {
+        return;
+    };
+
+    let since = format::now_secs() - insights::WINDOW_SECS;
+    let samples = store.samples_since(since).unwrap_or_default();
+    let usage = store.app_cpu_since(since).unwrap_or_default();
+    state.widgets.insights.set_data(samples, usage);
 }
 
 /// Median draw of the last week's discharging samples, for the "typically"
@@ -514,6 +554,113 @@ fn stop_timers(timers: &Rc<RefCell<Timers>>) {
     if let Some(id) = timers.history.take() {
         id.remove();
     }
+}
+
+/// What the Power card shows.
+#[derive(Debug, Clone, PartialEq)]
+struct PowerCard {
+    title: String,
+    value: String,
+    subtitle: String,
+    tone: Tone,
+}
+
+/// "Charging · +19.4 W · into battery", "Discharging · −8.2 W · from battery".
+///
+/// Watts are the real power at the battery terminals; the %/h rate uses the
+/// nominal figure so it matches the Wh scale the level is computed on.
+fn power_card(reading: &Reading) -> PowerCard {
+    let watts = reading.display_power_w();
+    let rate = reading.rate_pct_per_h();
+    let saver = reading.profile.is_saver();
+    let plugged = plugged_in(reading.status, reading.ac_online);
+
+    let (title, value, subtitle, tone) = match reading.status {
+        Status::Charging => (
+            "Charging",
+            watts.map(|watts| format!("+{watts:.1} W")),
+            match rate {
+                Some(rate) => format!("into battery · +{rate:.0} %/h"),
+                None => "into battery".to_owned(),
+            },
+            Tone::Success,
+        ),
+        Status::Discharging => (
+            if saver {
+                "Discharging · battery saver"
+            } else {
+                "Discharging"
+            },
+            watts.map(|watts| format!("−{watts:.1} W")),
+            match rate {
+                Some(rate) => format!("from battery · −{rate:.0} %/h"),
+                None => "from battery".to_owned(),
+            },
+            if saver { Tone::Warning } else { Tone::Plain },
+        ),
+        Status::Full => (
+            "Plugged in",
+            Some("0 W".to_owned()),
+            "fully charged".to_owned(),
+            Tone::Success,
+        ),
+        Status::NotCharging => (
+            "Plugged in",
+            Some("0 W".to_owned()),
+            "not charging · held by firmware".to_owned(),
+            Tone::Success,
+        ),
+        Status::Unknown => (
+            if plugged { "Plugged in" } else { "On battery" },
+            watts.map(|watts| format!("{watts:.1} W")),
+            String::new(),
+            if plugged { Tone::Success } else { Tone::Plain },
+        ),
+    };
+
+    PowerCard {
+        title: title.to_owned(),
+        value: value.unwrap_or_else(|| "n/a".to_owned()),
+        subtitle,
+        tone,
+    }
+}
+
+/// Proxy for the power-profiles service (tuned-ppd or power-profiles-daemon).
+/// `None` when neither is running; the profile is then simply unknown.
+fn profile_proxy() -> Option<gio::DBusProxy> {
+    for (name, path) in [
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+        ),
+        ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"),
+    ] {
+        let proxy = gio::DBusProxy::for_bus_sync(
+            gio::BusType::System,
+            gio::DBusProxyFlags::DO_NOT_AUTO_START,
+            None,
+            name,
+            path,
+            name,
+            gio::Cancellable::NONE,
+        )
+        .ok();
+        if let Some(proxy) = proxy
+            && proxy.cached_property("ActiveProfile").is_some()
+        {
+            return Some(proxy);
+        }
+    }
+    None
+}
+
+fn current_profile(proxy: Option<&gio::DBusProxy>) -> PowerProfile {
+    proxy
+        .and_then(|proxy| proxy.cached_property("ActiveProfile"))
+        .and_then(|value| value.get::<String>())
+        .map(|name| PowerProfile::parse(&name))
+        .unwrap_or_default()
 }
 
 /// One-line status under the big number.
@@ -575,11 +722,13 @@ mod tests {
             full_wh: Some(31.0),
             design_wh: Some(42.0),
             power_w: Some(9.0),
+            power_actual_w: Some(9.6),
             voltage_v: Some(12.0),
             cycle_count: None,
             temp_c: None,
             charge_limit_pct: None,
             capacity_pct: None,
+            profile: PowerProfile::Balanced,
         }
     }
 
@@ -648,6 +797,45 @@ mod tests {
             hero_text(&reading(Status::Charging), &estimate),
             "Charging · almost full"
         );
+    }
+
+    #[test]
+    fn power_card_says_charging_with_signed_real_watts() {
+        let card = power_card(&reading(Status::Charging));
+        assert_eq!(card.title, "Charging");
+        assert_eq!(card.value, "+9.6 W", "real power, not the nominal 9.0 W");
+        // 9.0 W nominal / 31 Wh = 29 %/h.
+        assert_eq!(card.subtitle, "into battery · +29 %/h");
+        assert_eq!(card.tone, Tone::Success);
+    }
+
+    #[test]
+    fn power_card_says_discharging_and_flags_battery_saver() {
+        let card = power_card(&reading(Status::Discharging));
+        assert_eq!(card.title, "Discharging");
+        assert_eq!(card.value, "−9.6 W");
+        assert_eq!(card.subtitle, "from battery · −29 %/h");
+        assert_eq!(card.tone, Tone::Plain);
+
+        let mut saver = reading(Status::Discharging);
+        saver.profile = PowerProfile::PowerSaver;
+        let card = power_card(&saver);
+        assert_eq!(card.title, "Discharging · battery saver");
+        assert_eq!(card.tone, Tone::Warning);
+    }
+
+    #[test]
+    fn power_card_on_ac_without_charging() {
+        let held = power_card(&reading(Status::NotCharging));
+        assert_eq!(held.title, "Plugged in");
+        assert_eq!(held.value, "0 W");
+        assert_eq!(held.tone, Tone::Success);
+        assert_eq!(power_card(&reading(Status::Full)).subtitle, "fully charged");
+
+        let mut unknown = reading(Status::Discharging);
+        unknown.power_actual_w = None;
+        unknown.power_w = None;
+        assert_eq!(power_card(&unknown).value, "n/a");
     }
 
     #[test]

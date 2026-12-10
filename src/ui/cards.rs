@@ -7,11 +7,12 @@ use gtk::pango;
 #[derive(Clone)]
 pub struct StatCard {
     pub root: gtk::Box,
+    pub title: gtk::Label,
     pub value: gtk::Label,
     pub subtitle: gtk::Label,
 }
 
-/// Build a card. `title` is fixed; the value and subtitle are updated live.
+/// Build a card. The title, value and subtitle can all be updated live.
 pub fn stat_card(title: &str) -> StatCard {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
     root.add_css_class("card");
@@ -23,6 +24,7 @@ pub fn stat_card(title: &str) -> StatCard {
     title_label.set_xalign(0.0);
     title_label.add_css_class("caption");
     title_label.add_css_class("dim-label");
+    title_label.set_ellipsize(pango::EllipsizeMode::End);
 
     let value = gtk::Label::new(None);
     value.set_xalign(0.0);
@@ -40,9 +42,20 @@ pub fn stat_card(title: &str) -> StatCard {
 
     StatCard {
         root,
+        title: title_label,
         value,
         subtitle,
     }
+}
+
+/// Colour of a card's numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    /// Theme success colour (green).
+    Success,
+    /// Theme warning colour (yellow).
+    Warning,
 }
 
 impl StatCard {
@@ -52,13 +65,19 @@ impl StatCard {
         self.subtitle.set_visible(!subtitle.is_empty());
     }
 
-    /// Tint the card's numbers with the theme's success colour.
-    pub fn set_success(&self, success: bool) {
+    pub fn set_title(&self, title: &str) {
+        self.title.set_text(title);
+    }
+
+    /// Tint the card's numbers with a theme colour.
+    pub fn set_tone(&self, tone: Tone) {
         for label in [&self.value, &self.subtitle] {
-            if success {
-                label.add_css_class("success");
-            } else {
-                label.remove_css_class("success");
+            label.remove_css_class("success");
+            label.remove_css_class("warning");
+            match tone {
+                Tone::Plain => {}
+                Tone::Success => label.add_css_class("success"),
+                Tone::Warning => label.add_css_class("warning"),
             }
         }
     }

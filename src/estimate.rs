@@ -314,11 +314,13 @@ mod tests {
             full_wh: Some(40.0),
             design_wh: Some(50.0),
             power_w,
+            power_actual_w: None,
             voltage_v: Some(12.0),
             cycle_count: None,
             temp_c: None,
             charge_limit_pct: None,
             capacity_pct: None,
+            profile: Default::default(),
         }
     }
 

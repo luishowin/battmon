@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result, bail};
 use battmon::format;
-use battmon::model::{Reading, Status};
+use battmon::model::{PowerProfile, Reading, Status};
 use battmon::store::Store;
 use std::path::PathBuf;
 
@@ -56,19 +56,23 @@ fn main() -> Result<()> {
             }
 
             let hour = (offset / 3_600) % 24;
+            // Battery saver on in the afternoons of odd days.
+            let saver = day % 2 == 1 && (13..16).contains(&hour);
             let (status, power_w) = if (7..16).contains(&hour) {
                 // Light load with a slow wobble and a lunchtime spike.
                 let wobble = ((slot as f64 / 11.0).sin() + 1.0) * 0.5;
                 let spike = if (300..312).contains(&slot) { 8.0 } else { 0.0 };
-                (Status::Discharging, 3.0 + wobble + spike)
+                let base = if saver { 2.3 } else { 3.0 };
+                (Status::Discharging, base + wobble + spike)
             } else if (16..18).contains(&hour) {
+                // Constant current to ~50 %, then the taper seen on the HP.
                 let level = energy_wh / full_wh;
-                let taper = if level > 0.9 {
-                    (1.0 - (level - 0.9) * 6.0).clamp(0.15, 1.0)
+                let power = if level < 0.5 {
+                    25.0
                 } else {
-                    1.0
+                    (25.0 - (level - 0.5) * 50.0).max(3.0)
                 };
-                (Status::Charging, 19.5 * taper)
+                (Status::Charging, power)
             } else {
                 (Status::Full, 0.0)
             };
@@ -88,16 +92,23 @@ fn main() -> Result<()> {
                 full_wh: Some(full_wh),
                 design_wh: Some(DESIGN_WH),
                 power_w: Some(power_w),
-                voltage_v: Some(11.8),
+                power_actual_w: Some(power_w * 12.3 / 11.55),
+                voltage_v: Some(12.3),
                 cycle_count: Some(333),
                 temp_c: None,
                 charge_limit_pct: None,
                 capacity_pct: Some((energy_wh / full_wh * 100.0).round() as u8),
+                profile: if saver {
+                    PowerProfile::PowerSaver
+                } else {
+                    PowerProfile::Balanced
+                },
             };
 
             if store.insert_sample(&reading)? {
                 written += 1;
                 last_energy = energy_wh;
+                store.insert_app_cpu(ts, &app_usage(slot, status))?;
             }
         }
 
@@ -120,6 +131,25 @@ fn main() -> Result<()> {
         last_energy / 30.99 * 100.0
     );
     Ok(())
+}
+
+/// Plausible per-minute CPU milliseconds for a handful of apps.
+fn app_usage(slot: i64, status: Status) -> Vec<(String, i64)> {
+    let wave = |period: f64| (((slot as f64) / period).sin() + 1.0) * 0.5;
+    let mut usage = vec![
+        ("google-chrome".to_owned(), (6_000.0 + 9_000.0 * wave(17.0)) as i64),
+        ("@shell".to_owned(), (2_500.0 + 1_500.0 * wave(5.0)) as i64),
+        ("@services".to_owned(), (800.0 + 600.0 * wave(29.0)) as i64),
+        ("org.gnome.Ptyxis".to_owned(), (300.0 + 200.0 * wave(7.0)) as i64),
+    ];
+    if (300..312).contains(&slot) {
+        // The lunchtime spike was a build.
+        usage.push(("code".to_owned(), 45_000));
+    }
+    if status == Status::Discharging && slot % 3 == 0 {
+        usage.push(("org.gnome.Nautilus".to_owned(), 400));
+    }
+    usage
 }
 
 struct Options {

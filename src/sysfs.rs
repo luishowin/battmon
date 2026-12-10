@@ -4,7 +4,7 @@
 //! tests can point it at `tests/fixtures/<name>/sys` without root or a battery.
 //! Nothing here panics: unreadable or malformed files simply produce `None`.
 
-use crate::model::{BatteryInfo, Reading, Status};
+use crate::model::{BatteryInfo, PowerProfile, Reading, Status};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -176,11 +176,18 @@ impl Battery {
             .map(|uwh| uwh as f64 / UWH_PER_WH)
             .or_else(|| charge_wh(read_i64(dir, "charge_full_design"), convert_uv));
 
-        let power_w = read_i64(dir, "power_now")
-            .map(|uw| (uw as f64 / UWH_PER_WH).abs())
-            .or_else(|| {
-                current_w(read_i64(dir, "current_now"), convert_uv).map(f64::abs)
-            });
+        let power_now_w = read_i64(dir, "power_now").map(|uw| (uw as f64 / UWH_PER_WH).abs());
+        let current_ua = read_i64(dir, "current_now");
+        let voltage_now_uv = read_i64(dir, "voltage_now");
+
+        let power_w =
+            power_now_w.or_else(|| current_w(current_ua, convert_uv).map(f64::abs));
+
+        // What actually flows at the terminals: while charging the cell sits
+        // well above its nominal voltage, so this is 4-9% above `power_w`.
+        let power_actual_w = power_now_w.or_else(|| {
+            current_w(current_ua, voltage_now_uv.or(convert_uv)).map(f64::abs)
+        });
 
         Reading {
             ts,
@@ -192,7 +199,8 @@ impl Battery {
             full_wh,
             design_wh,
             power_w,
-            voltage_v: read_i64(dir, "voltage_now").map(|uv| uv as f64 / UV_PER_V),
+            power_actual_w,
+            voltage_v: voltage_now_uv.map(|uv| uv as f64 / UV_PER_V),
             cycle_count: read_i64(dir, "cycle_count")
                 .filter(|count| *count > 0)
                 .and_then(|count| u32::try_from(count).ok()),
@@ -200,6 +208,7 @@ impl Battery {
             charge_limit_pct: read_i64(dir, "charge_control_end_threshold")
                 .and_then(|pct| u8::try_from(pct).ok()),
             capacity_pct: read_i64(dir, "capacity").and_then(|pct| u8::try_from(pct).ok()),
+            profile: PowerProfile::Unknown,
         }
     }
 }
@@ -272,6 +281,9 @@ mod tests {
         assert!(approx(reading.design_wh, 42.042));
         // 1.513 A * 11.55 V; UPower's energy-rate is 17.475 W.
         assert!(approx(reading.power_w, 17.475_15));
+        // The real power uses the terminal voltage: 1.513 A * 12.502 V.
+        assert!(approx(reading.power_actual_w, 18.915_53));
+        assert!(approx(reading.display_power_w(), 18.915_53));
         assert!(approx(reading.voltage_v, 12.502));
 
         assert_eq!(reading.cycle_count, Some(333));
@@ -293,6 +305,8 @@ mod tests {
         assert!(approx(reading.full_wh, 45.0));
         assert!(approx(reading.design_wh, 51.0));
         assert!(approx(reading.power_w, 7.8));
+        // `power_now` is already real power.
+        assert!(approx(reading.power_actual_w, 7.8));
         assert!(approx(reading.voltage_v, 11.5));
         assert_eq!(reading.cycle_count, Some(214));
         assert_eq!(reading.temp_c, Some(30.5));

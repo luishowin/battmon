@@ -1,10 +1,14 @@
 //! Battmon sampler daemon.
 //!
 //! Samples sysfs every few seconds and persists a row every minute, plus one
-//! immediately whenever the battery status or wall power changes.
+//! immediately whenever the battery status, wall power or power profile
+//! changes. Each row also records how much CPU time every app used since the
+//! previous row, for the "what used your battery" estimate.
 
 use anyhow::{Context, Result, bail};
+use battmon::apps::{CgroupLayout, CpuTracker};
 use battmon::model::{BatteryInfo, Reading, Status};
+use battmon::profile::ProfileSource;
 use battmon::store::{RETENTION_DAYS, Store, default_db_path};
 use battmon::sysfs::Sysfs;
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -137,7 +141,8 @@ fn once() -> Result<()> {
         )
     })?;
 
-    let reading = battery.read(unix_now()?, sysfs.ac_online());
+    let mut reading = battery.read(unix_now()?, sysfs.ac_online());
+    reading.profile = ProfileSource::from_env().query();
     print!("{}", render(&reading, &battery.info));
     Ok(())
 }
@@ -170,20 +175,36 @@ fn run_daemon(options: &Options) -> Result<()> {
         options.persist
     );
 
+    let profiles = ProfileSource::from_env();
+    let cgroups = CgroupLayout::discover();
+    let mut cpu = CpuTracker::default();
+    // Prime the counters so the first stored row has a real interval behind it.
+    cpu.deltas(cgroups.read());
+    match &cgroups.app_slice {
+        Some(slice) => eprintln!("battmond: app CPU time from {}", slice.display()),
+        None => eprintln!("battmond: no app.slice found; per-app usage disabled"),
+    }
+
     let mut sampler = Sampler::default();
     let mut next_tick = 0;
+    let mut profile_token = profiles.watch_token();
 
     loop {
         let now = unix_now()?;
         if now >= next_tick {
             let ac_online = sysfs.ac_online();
             let status = battery.status();
+            let token = profiles.watch_token();
+            let profile_moved = token != profile_token;
+            profile_token = token;
 
-            // Cheap poll: only pay for the full attribute set when the row is
-            // due or the state changed.
-            if sampler.should_persist(status, ac_online, now, options.persist) {
-                let reading = battery.read(now, ac_online);
-                if let Err(err) = sampler.tick(&store, &reading, options.persist) {
+            // Cheap poll: only pay for the full attribute set, the D-Bus query
+            // and the cgroup walk when the row is due or something changed.
+            if profile_moved || sampler.should_persist(status, ac_online, now, options.persist) {
+                let mut reading = battery.read(now, ac_online);
+                reading.profile = profiles.query();
+                let usage = || cpu.deltas(cgroups.read());
+                if let Err(err) = sampler.tick(&store, &reading, options.persist, usage) {
                     // A transient database error must not kill the sampler.
                     eprintln!("battmond: sample rejected: {err:#}");
                 }
@@ -199,8 +220,9 @@ fn run_daemon(options: &Options) -> Result<()> {
     }
 
     // Final flush so stopping the service never loses the last few seconds.
-    let reading = battery.read(unix_now()?, sysfs.ac_online());
-    if let Err(err) = sampler.tick_forced(&store, &reading) {
+    let mut reading = battery.read(unix_now()?, sysfs.ac_online());
+    reading.profile = profiles.query();
+    if let Err(err) = sampler.tick_forced(&store, &reading, cpu.deltas(cgroups.read())) {
         eprintln!("battmond: final flush failed: {err:#}");
     }
     eprintln!("battmond: stopped");
@@ -236,34 +258,55 @@ impl Sampler {
         }
     }
 
-    /// Persist when due, when the status/AC state flips, or on the very first
-    /// tick. Does nothing when the reading lacks the Wh values the schema needs.
-    fn tick(&mut self, store: &Store, reading: &Reading, persist_secs: i64) -> Result<bool> {
+    /// Persist when due, when the status/AC/profile state flips, or on the
+    /// very first tick. Does nothing when the reading lacks the Wh values the
+    /// schema needs.
+    ///
+    /// `usage` reads the per-app CPU deltas. It is only called when a row is
+    /// actually written, so CPU time keeps accumulating across skipped ticks.
+    fn tick(
+        &mut self,
+        store: &Store,
+        reading: &Reading,
+        persist_secs: i64,
+        usage: impl FnOnce() -> Vec<(String, i64)>,
+    ) -> Result<bool> {
         let changed = self.last.as_ref().is_none_or(|previous| {
-            previous.status != reading.status || previous.ac_online != reading.ac_online
+            previous.status != reading.status
+                || previous.ac_online != reading.ac_online
+                || previous.profile != reading.profile
         });
         let due = self.last.as_ref().is_none_or(|previous| {
             // A clock that jumped backwards also forces a row.
             reading.ts - previous.ts >= persist_secs || reading.ts < previous.ts
         });
 
-        if !(changed || due) {
+        if !(changed || due) || !reading.is_storable() {
             return Ok(false);
         }
-        self.persist(store, reading)
+        self.persist(store, reading, usage())
     }
 
     /// Persist unconditionally (shutdown flush), subject to the schema needs.
-    fn tick_forced(&mut self, store: &Store, reading: &Reading) -> Result<bool> {
-        self.persist(store, reading)
+    fn tick_forced(
+        &mut self,
+        store: &Store,
+        reading: &Reading,
+        usage: Vec<(String, i64)>,
+    ) -> Result<bool> {
+        self.persist(store, reading, usage)
     }
 
-    fn persist(&mut self, store: &Store, reading: &Reading) -> Result<bool> {
+    fn persist(&mut self, store: &Store, reading: &Reading, usage: Vec<(String, i64)>) -> Result<bool> {
         if !reading.is_storable() {
             return Ok(false);
         }
         if !store.insert_sample(reading)? {
             return Ok(false);
+        }
+        if let Err(err) = store.insert_app_cpu(reading.ts, &usage) {
+            // App usage is a nice-to-have; never lose the sample over it.
+            eprintln!("battmond: app usage not stored: {err:#}");
         }
 
         self.accumulate_discharge(store, reading)?;
@@ -354,7 +397,9 @@ fn render(reading: &Reading, info: &BatteryInfo) -> String {
     out.push_str(&format!("{:<13}{}\n", "full", wh(reading.full_wh)));
     out.push_str(&format!("{:<13}{}\n", "design", wh(reading.design_wh)));
     out.push_str(&format!("{:<13}{}\n", "health", pct(reading.health_pct(), 1)));
-    out.push_str(&format!("{:<13}{}\n", "power", watt(reading.power_w)));
+    out.push_str(&format!("{:<13}{}\n", "profile", reading.profile.label()));
+    out.push_str(&format!("{:<13}{}\n", "power", watt(reading.power_actual_w)));
+    out.push_str(&format!("{:<13}{}\n", "nominal", watt(reading.power_w)));
     out.push_str(&format!(
         "{:<13}{}\n",
         "rate",
@@ -436,6 +481,7 @@ fn watt(value: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use battmon::model::PowerProfile;
 
     fn reading(ts: i64, energy_wh: f64, status: Status, ac: bool) -> Reading {
         Reading {
@@ -446,12 +492,54 @@ mod tests {
             full_wh: Some(31.0),
             design_wh: Some(42.0),
             power_w: Some(8.0),
+            power_actual_w: Some(8.4),
             voltage_v: Some(12.0),
             cycle_count: None,
             temp_c: None,
             charge_limit_pct: None,
             capacity_pct: None,
+            profile: PowerProfile::Balanced,
         }
+    }
+
+    #[test]
+    fn profile_flip_writes_immediately() {
+        let store = Store::open_in_memory().unwrap();
+        let mut sampler = Sampler::default();
+
+        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap();
+        let mut saver = reading(1_010, 25.0, Status::Discharging, false);
+        saver.profile = PowerProfile::PowerSaver;
+        assert!(sampler.tick(&store, &saver, 60, Vec::new).unwrap());
+
+        let rows = store.samples_since(0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].profile, PowerProfile::PowerSaver);
+    }
+
+    #[test]
+    fn app_usage_is_stored_with_the_row_and_only_read_when_writing() {
+        let store = Store::open_in_memory().unwrap();
+        let mut sampler = Sampler::default();
+        let mut reads = 0;
+
+        let usage = || vec![("firefox".to_owned(), 1_500)];
+        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, usage).unwrap();
+
+        // Not due: the cgroup counters must not be consumed.
+        let skipped = sampler
+            .tick(&store, &reading(1_010, 25.0, Status::Discharging, false), 60, || {
+                reads += 1;
+                Vec::new()
+            })
+            .unwrap();
+        assert!(!skipped);
+        assert_eq!(reads, 0);
+
+        let rows = store.app_cpu_since(0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ts, 1_000);
+        assert_eq!(rows[0].app, "firefox");
     }
 
     #[test]
@@ -459,9 +547,9 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        assert!(sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60).unwrap());
-        assert!(!sampler.tick(&store, &reading(1_010, 24.9, Status::Discharging, false), 60).unwrap());
-        assert!(sampler.tick(&store, &reading(1_060, 24.7, Status::Discharging, false), 60).unwrap());
+        assert!(sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap());
+        assert!(!sampler.tick(&store, &reading(1_010, 24.9, Status::Discharging, false), 60, Vec::new).unwrap());
+        assert!(sampler.tick(&store, &reading(1_060, 24.7, Status::Discharging, false), 60, Vec::new).unwrap());
         assert_eq!(store.sample_count().unwrap(), 2);
     }
 
@@ -482,7 +570,7 @@ mod tests {
         assert!(sampler.should_persist(Status::Discharging, Some(false), 1_000, 60));
 
         sampler
-            .tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60)
+            .tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new)
             .unwrap();
 
         assert!(!sampler.should_persist(Status::Discharging, Some(false), 1_010, 60));
@@ -496,9 +584,9 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60).unwrap();
+        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap();
         // Only five seconds later, but AC came on: must be persisted.
-        assert!(sampler.tick(&store, &reading(1_005, 25.0, Status::Charging, true), 60).unwrap());
+        assert!(sampler.tick(&store, &reading(1_005, 25.0, Status::Charging, true), 60, Vec::new).unwrap());
         assert_eq!(store.sample_count().unwrap(), 2);
     }
 
@@ -507,8 +595,8 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60).unwrap();
-        sampler.tick(&store, &reading(1_060, 24.0, Status::Discharging, false), 60).unwrap();
+        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap();
+        sampler.tick(&store, &reading(1_060, 24.0, Status::Discharging, false), 60, Vec::new).unwrap();
         assert!((store.cumulative_discharge_wh().unwrap() - 1.0).abs() < 1e-9);
     }
 
@@ -517,10 +605,10 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60).unwrap();
+        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap();
         // Six hours later: the battery really did drain, but we cannot attribute
         // it to the tracked window.
-        sampler.tick(&store, &reading(1_000 + 6 * 3_600, 10.0, Status::Discharging, false), 60).unwrap();
+        sampler.tick(&store, &reading(1_000 + 6 * 3_600, 10.0, Status::Discharging, false), 60, Vec::new).unwrap();
         assert_eq!(store.cumulative_discharge_wh().unwrap(), 0.0);
     }
 
@@ -529,9 +617,9 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        sampler.tick(&store, &reading(1_000, 20.0, Status::Charging, true), 60).unwrap();
+        sampler.tick(&store, &reading(1_000, 20.0, Status::Charging, true), 60, Vec::new).unwrap();
         // Energy went up; the signed drop is negative anyway.
-        sampler.tick(&store, &reading(1_060, 22.0, Status::Charging, true), 60).unwrap();
+        sampler.tick(&store, &reading(1_060, 22.0, Status::Charging, true), 60, Vec::new).unwrap();
         assert_eq!(store.cumulative_discharge_wh().unwrap(), 0.0);
     }
 
@@ -540,8 +628,8 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        sampler.tick(&store, &reading(10_000, 25.0, Status::Discharging, false), 60).unwrap();
-        assert!(sampler.tick(&store, &reading(9_000, 24.0, Status::Discharging, false), 60).unwrap());
+        sampler.tick(&store, &reading(10_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap();
+        assert!(sampler.tick(&store, &reading(9_000, 24.0, Status::Discharging, false), 60, Vec::new).unwrap());
         assert_eq!(store.sample_count().unwrap(), 2);
         assert_eq!(store.cumulative_discharge_wh().unwrap(), 0.0);
     }
@@ -553,9 +641,9 @@ mod tests {
 
         let mut broken = reading(1_000, 25.0, Status::Discharging, false);
         broken.energy_wh = None;
-        assert!(!sampler.tick(&store, &broken, 60).unwrap());
+        assert!(!sampler.tick(&store, &broken, 60, Vec::new).unwrap());
 
-        assert!(sampler.tick(&store, &reading(1_010, 25.0, Status::Discharging, false), 60).unwrap());
+        assert!(sampler.tick(&store, &reading(1_010, 25.0, Status::Discharging, false), 60, Vec::new).unwrap());
         assert_eq!(store.sample_count().unwrap(), 1);
     }
 
@@ -564,8 +652,8 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut sampler = Sampler::default();
 
-        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60).unwrap();
-        sampler.tick(&store, &reading(1_060, 24.5, Status::Discharging, false), 60).unwrap();
+        sampler.tick(&store, &reading(1_000, 25.0, Status::Discharging, false), 60, Vec::new).unwrap();
+        sampler.tick(&store, &reading(1_060, 24.5, Status::Discharging, false), 60, Vec::new).unwrap();
         // Same local day in every timezone (1000 and 1060 are 16 minutes apart).
         assert_eq!(store.daily_health().unwrap().len(), 1);
     }

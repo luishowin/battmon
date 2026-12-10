@@ -75,6 +75,61 @@ impl fmt::Display for Status {
     }
 }
 
+/// Active power profile (GNOME's "Power Mode"; `PowerSaver` is battery saver).
+///
+/// The discriminants are part of the database format: do not renumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[repr(i64)]
+pub enum PowerProfile {
+    #[default]
+    Unknown = 0,
+    PowerSaver = 1,
+    Balanced = 2,
+    Performance = 3,
+}
+
+impl PowerProfile {
+    /// Parse a power-profiles-daemon / tuned-ppd profile name. Quotes and the
+    /// `s ` type prefix of `busctl get-property` output are tolerated.
+    pub fn parse(raw: &str) -> Self {
+        let raw = raw.trim();
+        let raw = raw.strip_prefix("s ").unwrap_or(raw);
+        match raw.trim_matches('"').to_ascii_lowercase().as_str() {
+            "power-saver" => Self::PowerSaver,
+            "balanced" => Self::Balanced,
+            "performance" => Self::Performance,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Decode a value previously written to the database (`NULL` is unknown).
+    pub fn from_i64(value: Option<i64>) -> Self {
+        match value {
+            Some(1) => Self::PowerSaver,
+            Some(2) => Self::Balanced,
+            Some(3) => Self::Performance,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub fn is_saver(self) -> bool {
+        self == Self::PowerSaver
+    }
+}
+
 /// Static identity of a battery, read once at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatteryInfo {
@@ -118,8 +173,13 @@ pub struct Reading {
     pub full_wh: Option<f64>,
     /// Capacity when the battery was new.
     pub design_wh: Option<f64>,
-    /// Unsigned magnitude in watts; direction comes from [`Reading::status`].
+    /// Unsigned magnitude in watts at the *nominal* voltage, on the same scale
+    /// as the Wh values; the estimators use this one. Direction comes from
+    /// [`Reading::status`].
     pub power_w: Option<f64>,
+    /// Unsigned real electrical power at the battery terminals (`power_now`,
+    /// or `current_now × voltage_now`). This is what the UI shows.
+    pub power_actual_w: Option<f64>,
     pub voltage_v: Option<f64>,
     /// `None` when the firmware reports 0 or nothing at all.
     pub cycle_count: Option<u32>,
@@ -127,6 +187,9 @@ pub struct Reading {
     pub charge_limit_pct: Option<u8>,
     /// Integer `capacity` file, used only when the Wh numbers are unavailable.
     pub capacity_pct: Option<u8>,
+    /// Power profile when the reading was taken. Filled by the caller (daemon
+    /// or window), not by sysfs.
+    pub profile: PowerProfile,
 }
 
 impl Reading {
@@ -157,6 +220,11 @@ impl Reading {
         }
     }
 
+    /// Real power when known, else the nominal-voltage figure.
+    pub fn display_power_w(&self) -> Option<f64> {
+        self.power_actual_w.or(self.power_w)
+    }
+
     /// True when the sample has the two values the `samples` table requires.
     pub fn is_storable(&self) -> bool {
         self.energy_wh.is_some() && self.full_wh.is_some() && self.level_pct().is_some()
@@ -176,11 +244,13 @@ mod tests {
             full_wh: full,
             design_wh: Some(51.0),
             power_w: Some(7.8),
+            power_actual_w: None,
             voltage_v: None,
             cycle_count: None,
             temp_c: None,
             charge_limit_pct: None,
             capacity_pct: None,
+            profile: PowerProfile::Unknown,
         }
     }
 
@@ -196,6 +266,22 @@ mod tests {
             assert_eq!(Status::from_i64(status.as_i64()), status);
             assert_eq!(Status::parse(status.label()), status);
         }
+    }
+
+    #[test]
+    fn profile_round_trips_and_parses_busctl_output() {
+        for profile in [
+            PowerProfile::Unknown,
+            PowerProfile::PowerSaver,
+            PowerProfile::Balanced,
+            PowerProfile::Performance,
+        ] {
+            assert_eq!(PowerProfile::from_i64(Some(profile.as_i64())), profile);
+            assert_eq!(PowerProfile::parse(profile.label()), profile);
+        }
+        assert_eq!(PowerProfile::from_i64(None), PowerProfile::Unknown);
+        assert_eq!(PowerProfile::parse("s \"power-saver\"\n"), PowerProfile::PowerSaver);
+        assert_eq!(PowerProfile::parse("powersave"), PowerProfile::Unknown);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use adw::prelude::*;
 use battmon::format;
 use battmon::model::Status;
+use battmon::report;
 use battmon::store::{DailyHealth, Sample};
 use gtk::cairo;
 use gtk::glib;
@@ -151,6 +152,7 @@ impl Charts {
         root.append(&header);
         root.append(&level);
         root.append(&power);
+        root.append(&legend());
         root.append(&health_box);
 
         // Range switching is instant: all 8 days are already in memory.
@@ -279,14 +281,16 @@ impl Plot {
 }
 
 #[derive(Clone, Copy)]
-struct Colors {
+pub struct Colors {
     fg: (f64, f64, f64),
     accent: (f64, f64, f64),
+    dark: bool,
 }
 
-fn colors(widget: &gtk::DrawingArea) -> Colors {
-    let fg = widget.color();
-    let accent = adw::StyleManager::default().accent_color_rgba();
+pub fn colors(widget: &impl IsA<gtk::Widget>) -> Colors {
+    let fg = widget.as_ref().color();
+    let style = adw::StyleManager::default();
+    let accent = style.accent_color_rgba();
     Colors {
         fg: (f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue())),
         accent: (
@@ -294,7 +298,130 @@ fn colors(widget: &gtk::DrawingArea) -> Colors {
             f64::from(accent.green()),
             f64::from(accent.blue()),
         ),
+        dark: style.is_dark(),
     }
+}
+
+/// What the battery was doing, for colouring the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerState {
+    Charging,
+    /// On AC, full or held by the firmware.
+    PluggedIdle,
+    /// On battery with the power-saver profile.
+    Saver,
+    /// On battery.
+    Battery,
+}
+
+impl PowerState {
+    pub const ALL: [Self; 4] = [Self::Charging, Self::PluggedIdle, Self::Saver, Self::Battery];
+
+    pub fn of(sample: &Sample) -> Self {
+        if sample.status == Status::Charging {
+            Self::Charging
+        } else if sample.plugged_in() {
+            Self::PluggedIdle
+        } else if sample.profile.is_saver() {
+            Self::Saver
+        } else {
+            Self::Battery
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Charging => "Charging",
+            Self::PluggedIdle => "Plugged in",
+            Self::Saver => "Battery saver",
+            Self::Battery => "On battery",
+        }
+    }
+
+    /// Line colour and the opacity it is drawn at. Adwaita's green and yellow
+    /// palette entries, a shade apart for light and dark backgrounds; plain
+    /// battery use keeps the user's accent colour.
+    pub fn color(self, colors: &Colors) -> ((f64, f64, f64), f64) {
+        let green = if colors.dark {
+            rgb(0x57, 0xe3, 0x89)
+        } else {
+            rgb(0x26, 0xa2, 0x69)
+        };
+        let yellow = if colors.dark {
+            rgb(0xf8, 0xe4, 0x5c)
+        } else {
+            rgb(0xe5, 0xa5, 0x0a)
+        };
+        match self {
+            Self::Charging => (green, 1.0),
+            Self::PluggedIdle => (green, 0.45),
+            Self::Saver => (yellow, 1.0),
+            Self::Battery => (colors.accent, 1.0),
+        }
+    }
+}
+
+fn rgb(red: u8, green: u8, blue: u8) -> (f64, f64, f64) {
+    (
+        f64::from(red) / 255.0,
+        f64::from(green) / 255.0,
+        f64::from(blue) / 255.0,
+    )
+}
+
+/// Split one continuous segment into runs of the same state. Neighbouring
+/// runs share their boundary sample so the line has no breaks.
+fn state_runs(segment: &[Sample]) -> Vec<(PowerState, &[Sample])> {
+    let mut runs = Vec::new();
+    let Some(first) = segment.first() else {
+        return runs;
+    };
+
+    let mut begin = 0;
+    let mut state = PowerState::of(first);
+    for (index, sample) in segment.iter().enumerate().skip(1) {
+        let next = PowerState::of(sample);
+        if next != state {
+            runs.push((state, &segment[begin..=index]));
+            begin = index;
+            state = next;
+        }
+    }
+    runs.push((state, &segment[begin..]));
+    runs
+}
+
+/// A small legend matching the chart colours.
+pub fn legend() -> adw::WrapBox {
+    let row = adw::WrapBox::new();
+    row.set_child_spacing(14);
+    row.set_line_spacing(4);
+    row.set_margin_start(LEFT as i32);
+
+    for state in PowerState::ALL {
+        let swatch = gtk::DrawingArea::new();
+        swatch.set_content_width(10);
+        swatch.set_content_height(10);
+        swatch.set_valign(gtk::Align::Center);
+        swatch.set_draw_func(move |area, cr, width, height| {
+            let (color, alpha) = state.color(&colors(area));
+            let radius = f64::from(width.min(height)) / 2.0;
+            cr.arc(radius, f64::from(height) / 2.0, radius, 0.0, std::f64::consts::TAU);
+            set_rgba(cr, color, alpha);
+            let _ = cr.fill();
+        });
+        redraw_on_theme_change(&[&swatch]);
+
+        let label = gtk::Label::new(Some(state.label()));
+        label.add_css_class("caption");
+        label.add_css_class("dim-label");
+
+        let item = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        item.append(&swatch);
+        item.append(&label);
+        row.append(&item);
+    }
+    row
 }
 
 fn draw_level(
@@ -309,68 +436,75 @@ fn draw_level(
     let start = end - state.range.seconds();
     let visible = visible_samples(&state.samples, start, end);
 
-    draw_charging_bands(cr, &plot, &visible, start, end, colors);
-
-    for (value, label) in [(100.0, "100%"), (50.0, "50%"), (0.0, "0%")] {
+    for (value, label) in [(100.0, "100%"), (0.0, "0%")] {
         let y = plot.y_at(value, 0.0, 100.0);
         line(cr, plot.x, y, plot.x + plot.width, y, colors.fg, 0.08, 1.0);
-        text_right(
-            cr,
-            plot.x - 6.0,
-            y + 4.0,
-            10.5,
-            colors.fg,
-            0.55,
-            label,
-        );
+        text_right(cr, plot.x - 6.0, y + 4.0, 10.5, colors.fg, 0.55, label);
+    }
+
+    // The 20-80 % band is where lithium cells age slowest.
+    for (value, label) in [(report::HIGH_PCT, "80%"), (report::LOW_PCT, "20%")] {
+        let y = plot.y_at(value, 0.0, 100.0);
+        cr.set_dash(&[4.0, 4.0], 0.0);
+        line(cr, plot.x, y, plot.x + plot.width, y, colors.fg, 0.32, 1.0);
+        cr.set_dash(&[], 0.0);
+        text_right(cr, plot.x - 6.0, y + 4.0, 10.5, colors.fg, 0.75, label);
     }
 
     draw_time_axis(cr, &plot, start, end, state.range, colors);
 
+    let max_points = (plot.width as usize).saturating_mul(2).max(16);
     for segment in segments(&visible) {
-        let points: Vec<(f64, f64)> = segment
-            .iter()
-            .filter_map(|sample| {
-                let level = sample.level_pct();
-                Some((
-                    plot.x_at(sample.ts, start, end),
-                    plot.y_at(level, 0.0, 100.0),
-                ))
-            })
-            .collect();
-        if points.is_empty() {
-            continue;
-        }
-
-        let points = thin(&points, (plot.width as usize).saturating_mul(2).max(16));
-
-        if points.len() == 1 {
+        if segment.len() == 1 {
             // A lone sample between two gaps still deserves a dot.
-            cr.arc(points[0].0, points[0].1, 2.0, 0.0, std::f64::consts::TAU);
-            set_rgba(cr, colors.accent, 0.9);
+            let sample = &segment[0];
+            let (color, alpha) = PowerState::of(sample).color(colors);
+            cr.arc(
+                plot.x_at(sample.ts, start, end),
+                plot.y_at(sample.level_pct(), 0.0, 100.0),
+                2.0,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            set_rgba(cr, color, alpha * 0.9);
             let _ = cr.fill();
             continue;
         }
 
-        if points.len() > 1 {
+        for (power_state, run) in state_runs(segment) {
+            let points: Vec<(f64, f64)> = run
+                .iter()
+                .map(|sample| {
+                    (
+                        plot.x_at(sample.ts, start, end),
+                        plot.y_at(sample.level_pct(), 0.0, 100.0),
+                    )
+                })
+                .collect();
+            let points = thin(&points, max_points);
+            if points.len() < 2 {
+                continue;
+            }
+            let (color, alpha) = power_state.color(colors);
+
             cr.move_to(points[0].0, plot.y + plot.height);
             for &(x, y) in &points {
                 cr.line_to(x, y);
             }
             cr.line_to(points[points.len() - 1].0, plot.y + plot.height);
             cr.close_path();
-            set_rgba(cr, colors.accent, 0.14);
+            set_rgba(cr, color, 0.16 * alpha);
             let _ = cr.fill();
-        }
 
-        cr.move_to(points[0].0, points[0].1);
-        for &(x, y) in points.iter().skip(1) {
-            cr.line_to(x, y);
+            cr.move_to(points[0].0, points[0].1);
+            for &(x, y) in points.iter().skip(1) {
+                cr.line_to(x, y);
+            }
+            set_rgba(cr, color, alpha);
+            cr.set_line_width(2.0);
+            cr.set_line_join(cairo::LineJoin::Round);
+            let _ = cr.stroke();
         }
-        set_rgba(cr, colors.accent, 1.0);
-        cr.set_line_width(2.0);
-        cr.set_line_join(cairo::LineJoin::Round);
-        let _ = cr.stroke();
     }
 
     if let Some(hover) = state.hover_ts
@@ -396,11 +530,21 @@ fn draw_power(
     let plot = Plot::for_power(f64::from(width), f64::from(height));
     let end = state.now;
     let start = end - state.range.seconds();
-    let visible = visible_samples(&state.samples, start, end);
+    let mut visible = visible_samples(&state.samples, start, end);
+
+    // Readings right after unplugging or waking are a firmware artefact on
+    // this HP (a 39.8 W ceiling value); they are left out of the line.
+    let transient = report::transient_flags(&visible);
+    for (sample, is_transient) in visible.iter_mut().zip(transient) {
+        if is_transient {
+            sample.power_w = None;
+            sample.power_actual_w = None;
+        }
+    }
 
     let peak = visible
         .iter()
-        .filter_map(|sample| sample.power_w)
+        .filter_map(Sample::display_power_w)
         .fold(0.0_f64, f64::max);
     let max_w = nice_max(peak);
 
@@ -413,35 +557,31 @@ fn draw_power(
 
     draw_time_axis(cr, &plot, start, end, state.range, colors);
 
+    let max_points = (plot.width as usize).saturating_mul(2).max(16);
     for segment in segments(&visible) {
-        let points: Vec<(f64, f64)> = segment
-            .iter()
-            .filter_map(|sample| {
-                let power = sample.power_w?;
-                Some((
-                    plot.x_at(sample.ts, start, end),
-                    plot.y_at(power, 0.0, max_w),
-                ))
-            })
-            .collect();
-        if points.len() < 2 {
-            continue;
-        }
+        for (power_state, run) in state_runs(segment) {
+            let points: Vec<(f64, f64)> = run
+                .iter()
+                .filter_map(|sample| {
+                    let power = sample.display_power_w()?;
+                    Some((plot.x_at(sample.ts, start, end), plot.y_at(power, 0.0, max_w)))
+                })
+                .collect();
+            let points = thin(&points, max_points);
+            if points.len() < 2 {
+                continue;
+            }
 
-        let points = thin(&points, (plot.width as usize).saturating_mul(2).max(16));
-        if points.len() < 2 {
-            cr.arc(points[0].0, points[0].1, 1.5, 0.0, std::f64::consts::TAU);
-            set_rgba(cr, colors.accent, 0.85);
-            let _ = cr.fill();
-            continue;
+            let (color, alpha) = power_state.color(colors);
+            cr.move_to(points[0].0, points[0].1);
+            for &(x, y) in points.iter().skip(1) {
+                cr.line_to(x, y);
+            }
+            set_rgba(cr, color, alpha * 0.9);
+            cr.set_line_width(1.5);
+            cr.set_line_join(cairo::LineJoin::Round);
+            let _ = cr.stroke();
         }
-        cr.move_to(points[0].0, points[0].1);
-        for &(x, y) in points.iter().skip(1) {
-            cr.line_to(x, y);
-        }
-        set_rgba(cr, colors.accent, 0.85);
-        cr.set_line_width(1.5);
-        let _ = cr.stroke();
     }
 
     if let Some(hover) = state.hover_ts
@@ -509,26 +649,6 @@ fn draw_health(
     }
 }
 
-fn draw_charging_bands(
-    cr: &cairo::Context,
-    plot: &Plot,
-    samples: &[Sample],
-    start: i64,
-    end: i64,
-    colors: &Colors,
-) {
-    for (band_start, band_end) in charging_bands(samples) {
-        let x0 = plot.x_at(band_start, start, end);
-        let x1 = plot.x_at(band_end, start, end);
-        if x1 <= x0 {
-            continue;
-        }
-        cr.rectangle(x0, plot.y, (x1 - x0).max(1.0), plot.height);
-        set_rgba(cr, colors.accent, 0.10);
-        let _ = cr.fill();
-    }
-}
-
 fn draw_time_axis(
     cr: &cairo::Context,
     plot: &Plot,
@@ -589,12 +709,17 @@ fn draw_tooltip(
     };
 
     let power = sample
-        .power_w
+        .display_power_w()
         .map(format_watt)
         .unwrap_or_else(|| "n/a".to_owned());
     let line1 = when;
+    let saver = if sample.profile.is_saver() {
+        " · battery saver"
+    } else {
+        ""
+    };
     let line2 = format!(
-        "{:.0}% · {power} · {}",
+        "{:.0}% · {power} · {}{saver}",
         sample.level_pct(),
         status_label(sample.status)
     );
@@ -756,35 +881,6 @@ fn segments(samples: &[Sample]) -> Vec<&[Sample]> {
     }
     out.push(&samples[begin..]);
     out
-}
-
-/// Where the battery was actually charging, merged across contiguous samples.
-fn charging_bands(samples: &[Sample]) -> Vec<(i64, i64)> {
-    let mut bands = Vec::new();
-    let mut open: Option<i64> = None;
-
-    for (index, sample) in samples.iter().enumerate() {
-        let gap_after = samples
-            .get(index + 1)
-            .is_some_and(|next| next.ts - sample.ts > GAP_SECS);
-
-        if sample.status == Status::Charging {
-            open.get_or_insert(sample.ts);
-        } else if let Some(start) = open.take() {
-            bands.push((start, sample.ts));
-        }
-
-        if gap_after && let Some(start) = open.take() {
-            bands.push((start, sample.ts));
-        }
-    }
-
-    if let Some(start) = open {
-        let end = samples.last().map(|sample| sample.ts).unwrap_or(start);
-        bands.push((start, end));
-    }
-
-    bands
 }
 
 /// Keep at most `max_points` samples while preserving per-bucket extremes, so
@@ -973,6 +1069,7 @@ fn text_center(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use battmon::model::PowerProfile;
 
     fn sample(ts: i64, status: Status, energy: f64, power: Option<f64>) -> Sample {
         Sample {
@@ -984,6 +1081,8 @@ mod tests {
             power_w: power,
             voltage_v: Some(12.0),
             temp_c: None,
+            profile: PowerProfile::Balanced,
+            power_actual_w: power,
         }
     }
 
@@ -992,6 +1091,71 @@ mod tests {
             .enumerate()
             .map(|(index, (ts, status))| sample(*ts, *status, 30.0 - index as f64, Some(8.0)))
             .collect()
+    }
+
+    #[test]
+    fn power_state_follows_status_ac_and_profile() {
+        let mut battery = sample(0, Status::Discharging, 20.0, None);
+        assert_eq!(PowerState::of(&battery), PowerState::Battery);
+        battery.profile = PowerProfile::PowerSaver;
+        assert_eq!(PowerState::of(&battery), PowerState::Saver);
+        // A stale AC flag does not make a discharging battery "plugged in".
+        battery.ac_online = true;
+        assert_eq!(PowerState::of(&battery), PowerState::Saver);
+
+        assert_eq!(PowerState::of(&sample(0, Status::Charging, 20.0, None)), PowerState::Charging);
+        assert_eq!(PowerState::of(&sample(0, Status::Full, 20.0, None)), PowerState::PluggedIdle);
+        assert_eq!(
+            PowerState::of(&sample(0, Status::NotCharging, 20.0, None)),
+            PowerState::PluggedIdle
+        );
+    }
+
+    #[test]
+    fn state_colors_are_green_yellow_and_accent() {
+        let colors = Colors {
+            fg: (0.0, 0.0, 0.0),
+            accent: (0.2, 0.5, 1.0),
+            dark: false,
+        };
+        let (charging, charging_alpha) = PowerState::Charging.color(&colors);
+        let (held, held_alpha) = PowerState::PluggedIdle.color(&colors);
+        let (saver, _) = PowerState::Saver.color(&colors);
+        let (battery, _) = PowerState::Battery.color(&colors);
+
+        assert!(charging.1 > charging.0 && charging.1 > charging.2, "green");
+        assert_eq!(held, charging);
+        assert!(held_alpha < charging_alpha, "plugged-in idle is a muted green");
+        assert!(saver.0 > 0.8 && saver.1 > 0.5 && saver.2 < 0.2, "yellow");
+        assert_eq!(battery, colors.accent);
+
+        let dark = Colors { dark: true, ..colors };
+        assert_ne!(PowerState::Charging.color(&dark).0, charging);
+    }
+
+    #[test]
+    fn state_runs_share_boundaries() {
+        let samples = series(&[
+            (0, Status::Discharging),
+            (60, Status::Discharging),
+            (120, Status::Charging),
+            (180, Status::Charging),
+            (240, Status::Full),
+        ]);
+        let runs = state_runs(&samples);
+        let shape: Vec<(PowerState, Vec<i64>)> = runs
+            .iter()
+            .map(|(state, run)| (*state, run.iter().map(|sample| sample.ts).collect()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (PowerState::Battery, vec![0, 60, 120]),
+                (PowerState::Charging, vec![120, 180, 240]),
+                (PowerState::PluggedIdle, vec![240]),
+            ]
+        );
+        assert!(state_runs(&[]).is_empty());
     }
 
     #[test]
@@ -1007,42 +1171,6 @@ mod tests {
     fn segments_keep_three_minute_cadence_together() {
         let samples = series(&[(0, Status::Discharging), (180, Status::Discharging)]);
         assert_eq!(segments(&samples).len(), 1);
-    }
-
-    #[test]
-    fn charging_bands_cover_contiguous_charge() {
-        let samples = series(&[
-            (0, Status::Discharging),
-            (60, Status::Charging),
-            (120, Status::Charging),
-            (180, Status::Discharging),
-        ]);
-        assert_eq!(charging_bands(&samples), vec![(60, 180)]);
-    }
-
-    #[test]
-    fn charging_band_stops_at_a_gap() {
-        let samples = series(&[
-            (0, Status::Charging),
-            (60, Status::Charging),
-            (3_600, Status::Charging),
-        ]);
-        let bands = charging_bands(&samples);
-        assert_eq!(bands.len(), 2);
-        assert_eq!(bands[0], (0, 60));
-        assert_eq!(bands[1], (3_600, 3_600));
-    }
-
-    #[test]
-    fn charging_band_closes_at_the_end() {
-        let samples = series(&[(0, Status::Charging), (60, Status::Charging)]);
-        assert_eq!(charging_bands(&samples), vec![(0, 60)]);
-    }
-
-    #[test]
-    fn no_bands_when_never_charging() {
-        let samples = series(&[(0, Status::Discharging), (60, Status::Discharging)]);
-        assert!(charging_bands(&samples).is_empty());
     }
 
     #[test]
@@ -1132,6 +1260,7 @@ mod tests {
         let colors = Colors {
             fg: (1.0, 1.0, 1.0),
             accent: (0.2, 0.5, 1.0),
+            dark: true,
         };
 
         draw_level(&colors, &cr, 600, 220, state);
@@ -1171,6 +1300,8 @@ mod tests {
                 power_w: Some(if status == Status::Charging { 18.0 } else { 7.5 }),
                 voltage_v: Some(12.0),
                 temp_c: None,
+                profile: if step < 40 { PowerProfile::PowerSaver } else { PowerProfile::Balanced },
+                power_actual_w: None,
             });
         }
 

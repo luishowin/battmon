@@ -3,14 +3,27 @@
 //! WAL mode so the GUI can read while the daemon writes. The daemon is the only
 //! writer; the GUI opens the same file read-only in practice.
 
-use crate::model::{Reading, Status};
+use crate::model::{PowerProfile, Reading, Status};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Bumped whenever `SCHEMA` changes in a way that needs code to migrate.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Bumped whenever the schema changes in a way that needs code to migrate.
+///
+/// 1: `samples`, `daily_health`, `meta`.
+/// 2: `samples.profile`, `samples.power_actual_w`, `app_cpu`.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Applied on top of the version 1 tables.
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS app_cpu (
+  ts      INTEGER NOT NULL,
+  app     TEXT NOT NULL,
+  cpu_ms  INTEGER NOT NULL,
+  PRIMARY KEY (ts, app)
+);
+"#;
 
 /// Raw samples are pruned after 30 days; `daily_health` is kept forever.
 pub const RETENTION_DAYS: i64 = 30;
@@ -58,6 +71,15 @@ impl DailyHealth {
     }
 }
 
+/// CPU time one app used in the interval that ended at `ts` (the timestamp of
+/// the sample stored alongside it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppCpu {
+    pub ts: i64,
+    pub app: String,
+    pub cpu_ms: i64,
+}
+
 /// One raw sample as read back from the database.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -69,9 +91,27 @@ pub struct Sample {
     pub power_w: Option<f64>,
     pub voltage_v: Option<f64>,
     pub temp_c: Option<f64>,
+    /// `Unknown` for rows written before schema 2.
+    pub profile: PowerProfile,
+    /// Real power at the terminals; `None` for rows written before schema 2.
+    pub power_actual_w: Option<f64>,
 }
 
 impl Sample {
+    /// Real power when recorded, else the nominal-voltage figure.
+    pub fn display_power_w(&self) -> Option<f64> {
+        self.power_actual_w.or(self.power_w)
+    }
+
+    /// Wall power, trusting a `Discharging` status over a stale `AC/online`.
+    pub fn plugged_in(&self) -> bool {
+        match self.status {
+            Status::Discharging => false,
+            Status::Unknown => self.ac_online,
+            status => status.is_on_ac(),
+        }
+    }
+
     /// Charge level in percent, clamped the same way [`Reading::level_pct`] does.
     pub fn level_pct(&self) -> f64 {
         if self.full_wh > 0.0 {
@@ -91,11 +131,13 @@ impl Sample {
             full_wh: Some(self.full_wh),
             design_wh: None,
             power_w: self.power_w,
+            power_actual_w: self.power_actual_w,
             voltage_v: self.voltage_v,
             cycle_count: None,
             temp_c: self.temp_c.map(|temp| temp as f32),
             charge_limit_pct: None,
             capacity_pct: None,
+            profile: self.profile,
         }
     }
 }
@@ -175,24 +217,54 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        match self.meta("schema_version")? {
-            None => {
-                self.set_meta("schema_version", &SCHEMA_VERSION.to_string())?;
+        // `SCHEMA` has just created the version 1 tables, so a fresh file is
+        // treated as version 1 and goes through the same steps as an old one.
+        let version: i64 = match self.meta("schema_version")? {
+            None => 1,
+            Some(raw) => raw
+                .parse()
+                .with_context(|| format!("schema_version is not a number: {raw}"))?,
+        };
+        if version > SCHEMA_VERSION {
+            bail!(
+                "database schema version {version} is newer than this build ({SCHEMA_VERSION}); \
+                 upgrade battmon"
+            );
+        }
+
+        if version < 2 {
+            let tx = self.conn.unchecked_transaction().context("starting migration")?;
+            // Guarded, so a half-applied migration can be re-run.
+            if !self.has_column("samples", "profile")? {
+                tx.execute_batch("ALTER TABLE samples ADD COLUMN profile INTEGER;")?;
             }
-            Some(raw) => {
-                let version: i64 = raw
-                    .parse()
-                    .with_context(|| format!("schema_version is not a number: {raw}"))?;
-                if version > SCHEMA_VERSION {
-                    bail!(
-                        "database schema version {version} is newer than this build ({SCHEMA_VERSION}); \
-                         upgrade battmon"
-                    );
-                }
-                // Future migrations go here, one `if version < N` block each.
+            if !self.has_column("samples", "power_actual_w")? {
+                tx.execute_batch("ALTER TABLE samples ADD COLUMN power_actual_w REAL;")?;
             }
+            tx.execute_batch(MIGRATION_V2)?;
+            tx.execute(
+                "INSERT INTO meta (k, v) VALUES ('schema_version', '2')
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                [],
+            )?;
+            tx.commit().context("migrating database to schema 2")?;
         }
         Ok(())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
+        Ok(statement.exists(params![table, column])?)
+    }
+
+    fn has_table(&self, table: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn schema_version(&self) -> Result<i64> {
@@ -214,8 +286,9 @@ impl Store {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO samples
-                   (ts, status, ac_online, energy_wh, full_wh, power_w, voltage_v, temp_c)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   (ts, status, ac_online, energy_wh, full_wh, power_w, voltage_v, temp_c,
+                    profile, power_actual_w)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     reading.ts,
                     reading.status.as_i64(),
@@ -225,6 +298,8 @@ impl Store {
                     reading.power_w,
                     reading.voltage_v,
                     reading.temp_c.map(f64::from),
+                    (reading.profile != PowerProfile::Unknown).then(|| reading.profile.as_i64()),
+                    reading.power_actual_w,
                 ],
             )
             .with_context(|| format!("inserting sample at {}", reading.ts))?;
@@ -240,11 +315,21 @@ impl Store {
 
     /// Raw samples at or after `since`, oldest first. Charts and the estimator
     /// seed use this; gaps are preserved rather than filled.
+    ///
+    /// Also reads a version 1 file (the GUI may start before the daemon has
+    /// migrated it): the newer columns then come back as `NULL`.
     pub fn samples_since(&self, since: i64) -> Result<Vec<Sample>> {
-        let mut statement = self.conn.prepare(
-            "SELECT ts, status, ac_online, energy_wh, full_wh, power_w, voltage_v, temp_c
+        let v2 = self.has_column("samples", "profile")?;
+        let sql = format!(
+            "SELECT ts, status, ac_online, energy_wh, full_wh, power_w, voltage_v, temp_c, {}
              FROM samples WHERE ts >= ?1 ORDER BY ts",
-        )?;
+            if v2 {
+                "profile, power_actual_w"
+            } else {
+                "NULL, NULL"
+            }
+        );
+        let mut statement = self.conn.prepare(&sql)?;
 
         let rows = statement.query_map(params![since], |row| {
             Ok(Sample {
@@ -256,6 +341,8 @@ impl Store {
                 power_w: row.get(5)?,
                 voltage_v: row.get(6)?,
                 temp_c: row.get(7)?,
+                profile: PowerProfile::from_i64(row.get(8)?),
+                power_actual_w: row.get(9)?,
             })
         })?;
 
@@ -266,13 +353,60 @@ impl Store {
         Ok(samples)
     }
 
-    /// Delete raw samples older than `keep_days` before ` now`.
+    /// Store the CPU time each app used in the interval ending at `ts`.
+    pub fn insert_app_cpu(&self, ts: i64, usage: &[(String, i64)]) -> Result<()> {
+        if usage.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "INSERT OR REPLACE INTO app_cpu (ts, app, cpu_ms) VALUES (?1, ?2, ?3)",
+            )?;
+            for (app, ms) in usage {
+                statement.execute(params![ts, app, ms])?;
+            }
+        }
+        tx.commit().with_context(|| format!("inserting app usage at {ts}"))?;
+        Ok(())
+    }
+
+    /// App CPU rows at or after `since`, oldest first. Empty on a version 1
+    /// file that has no `app_cpu` table yet.
+    pub fn app_cpu_since(&self, since: i64) -> Result<Vec<AppCpu>> {
+        if !self.has_table("app_cpu")? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT ts, app, cpu_ms FROM app_cpu WHERE ts >= ?1 ORDER BY ts, app",
+        )?;
+        let rows = statement.query_map(params![since], |row| {
+            Ok(AppCpu {
+                ts: row.get(0)?,
+                app: row.get(1)?,
+                cpu_ms: row.get(2)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Delete raw samples and app usage older than `keep_days` before `now`.
     pub fn prune(&self, keep_days: i64, now: i64) -> Result<usize> {
         let cutoff = now - keep_days * 86_400;
         let removed = self
             .conn
             .execute("DELETE FROM samples WHERE ts < ?1", params![cutoff])
             .context("pruning samples")?;
+        if self.has_table("app_cpu")? {
+            self.conn
+                .execute("DELETE FROM app_cpu WHERE ts < ?1", params![cutoff])
+                .context("pruning app usage")?;
+        }
         Ok(removed)
     }
 
@@ -421,12 +555,113 @@ mod tests {
             full_wh: Some(30.0),
             design_wh: Some(42.0),
             power_w: Some(8.0),
+            power_actual_w: Some(8.5),
             voltage_v: Some(12.0),
             cycle_count: None,
             temp_c: None,
             charge_limit_pct: None,
             capacity_pct: None,
+            profile: PowerProfile::PowerSaver,
         }
+    }
+
+    fn temp_db(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "battmon-test-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn remove_db(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    /// Build a file exactly as schema 1 left it, with one row.
+    fn write_v1_file(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO meta (k, v) VALUES ('schema_version', '1');
+             INSERT INTO samples (ts, status, ac_online, energy_wh, full_wh, power_w, voltage_v, temp_c)
+             VALUES (100, 1, 1, 20.0, 30.0, 17.5, 12.5, NULL);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn new_columns_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        store.insert_sample(&reading(100, 20.0, Status::Discharging)).unwrap();
+        let rows = store.samples_since(0).unwrap();
+        assert_eq!(rows[0].profile, PowerProfile::PowerSaver);
+        assert_eq!(rows[0].power_actual_w, Some(8.5));
+        assert_eq!(rows[0].display_power_w(), Some(8.5));
+        assert_eq!(rows[0].to_reading().profile, PowerProfile::PowerSaver);
+    }
+
+    #[test]
+    fn v1_file_is_readable_before_and_after_migration() {
+        let path = temp_db("v1");
+        write_v1_file(&path);
+
+        // The GUI opens it read-only before the new daemon has migrated it.
+        {
+            let store = Store::open_read_only(&path).unwrap();
+            let rows = store.samples_since(0).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].profile, PowerProfile::Unknown);
+            assert_eq!(rows[0].power_actual_w, None);
+            assert_eq!(rows[0].display_power_w(), Some(17.5));
+            assert!(store.app_cpu_since(0).unwrap().is_empty());
+        }
+
+        // The daemon migrates it; old rows survive with NULLs.
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), 2);
+            assert!(store.has_column("samples", "profile").unwrap());
+            assert!(store.has_column("samples", "power_actual_w").unwrap());
+            assert!(store.has_table("app_cpu").unwrap());
+            let rows = store.samples_since(0).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].profile, PowerProfile::Unknown);
+            assert_eq!(rows[0].energy_wh, 20.0);
+        }
+
+        // Reopening is a no-op.
+        assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 2);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn app_cpu_round_trips_and_prunes() {
+        let store = Store::open_in_memory().unwrap();
+        let now = 1_000 * 86_400;
+        let old = now - 40 * 86_400;
+        store
+            .insert_app_cpu(old, &[("firefox".to_owned(), 900)])
+            .unwrap();
+        store
+            .insert_app_cpu(now, &[("firefox".to_owned(), 1_200), ("@shell".to_owned(), 300)])
+            .unwrap();
+        store.insert_app_cpu(now + 60, &[]).unwrap();
+
+        assert_eq!(store.app_cpu_since(0).unwrap().len(), 3);
+        store.prune(RETENTION_DAYS, now).unwrap();
+        let rows = store.app_cpu_since(0).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                AppCpu { ts: now, app: "@shell".to_owned(), cpu_ms: 300 },
+                AppCpu { ts: now, app: "firefox".to_owned(), cpu_ms: 1_200 },
+            ]
+        );
     }
 
     #[test]

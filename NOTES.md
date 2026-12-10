@@ -134,3 +134,55 @@ Also: `Widget::color()` (theme foreground) and
 `StyleManager::accent_color_rgba()` drive every chart colour, so dark/light and
 the accent follow the system without any hardcoded palette.
 
+
+## M7: honest watts, battery saver, habits and per-app estimate
+
+### "My 45 W charger never shows 40 W"
+
+Battmon measures power **into the battery** (`current_now` × voltage), not what
+the adapter delivers. The adapter also runs the laptop (median ~6–8 W on this
+machine) and loses roughly a tenth as heat, and the battery's own controller
+sets the charge current. From 22 days of history, average W into the battery
+by level: 10–40 % ≈ 24 W, 50–70 % ≈ 19 W, 80 % ≈ 8–9 W, 90 %+ ≈ 4 W, which is the normal
+constant-current → constant-voltage taper. 24 + 8 + losses ≈ 35 W at the wall.
+
+**Decision 2, amended.** The UI now shows `power_actual_w`: `power_now` when it
+exists, else `|current_now| × voltage_now`. While charging the cell sits at
+12.0–12.6 V against the 11.55 V nominal, so the shown watts are 4–9 % higher than
+before. `power_w` stays at nominal voltage and still feeds the estimators, so
+`energy / power` remains consistent. Both are stored (schema 2).
+
+**39.8 W artefact.** Exactly 39.8 W (a 3.45 A reading at its ceiling) appeared 41 times in
+discharging samples, almost always the first one after unplugging or waking.
+`report::transient_flags` marks discharging samples within 180 s of a status
+change or gap; they are left out of the power chart and of all power statistics.
+
+### Battery saver
+
+The battery-saver state comes from the power-profiles D-Bus API (`ActiveProfile`,
+served by tuned-ppd here). `/etc/tuned/ppd_base_profile` is **not** enough,
+because GNOME's "power saver on low battery" uses a profile *hold*, which
+changes the active profile without writing that file. The daemon:
+- reads `/etc/tuned/active_profile` every tick, only as a cheap change detector
+  (tuned rewrites it on every switch, holds included);
+- runs `busctl get-property` when a row is due or that file changed.
+
+The GUI uses a `gio::DBusProxy`, whose cached property follows changes.
+
+### Per-app estimate
+
+Linux has no per-app energy counter. Every GNOME app runs in its own
+`app-…scope` under `user@UID.service/app.slice`, and cgroup v2's
+`cpu.stat:usage_usec` is readable without root. On each stored row the daemon
+records each app's CPU-ms delta (`app_cpu`), plus buckets for `session.slice`
+("Desktop shell") and `system.slice` + `background.slice` ("System services").
+`report::app_breakdown` splits on-battery energy into two parts:
+- the 10th percentile of discharge power is the idle floor (screen, idle,
+  radios), shown as "Display & idle";
+- the rest of each interval's energy is split by CPU share.
+
+GPU work is not attributed. Programs started from a terminal count toward the
+terminal.
+
+Schema 2 is applied by the daemon. The GUI still reads a schema 1 file (it
+selects `NULL` for the missing columns), so the order of upgrade does not matter.
