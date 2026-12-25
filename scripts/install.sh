@@ -18,7 +18,11 @@ mkdir -p "$bin_dir" "$app_dir" "$icon_dir" "$unit_dir" "$data_dir"
 
 install -m755 target/release/battmon "$bin_dir/battmon"
 install -m755 target/release/battmond "$bin_dir/battmond"
-install -m644 "$root/data/design.beben.Battmon.desktop" "$app_dir/design.beben.Battmon.desktop"
+# With the full path: a desktop session does not always have ~/.local/bin in its PATH, and would
+# then start another Battmon, such as an older one from the RPM.
+sed "s|^Exec=battmon|Exec=\"$bin_dir/battmon\"|" "$root/data/design.beben.Battmon.desktop" \
+    > "$app_dir/design.beben.Battmon.desktop"
+chmod 644 "$app_dir/design.beben.Battmon.desktop"
 install -m644 "$root/data/design.beben.Battmon.svg" "$icon_dir/design.beben.Battmon.svg"
 install -m644 "$root/data/battmond.service" "$unit_dir/battmond.service"
 
